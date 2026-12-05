@@ -16,13 +16,10 @@
  *   the SET operation when this throws.
  */
 
-export async function readStreamFully(
-  stream: ReadableStream<Uint8Array>
-): Promise<Buffer> {
+export async function readStreamFully(stream: ReadableStream<Uint8Array>): Promise<Buffer> {
   const reader = stream.getReader();
   const chunks: Uint8Array[] = [];
   try {
-     
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -31,15 +28,20 @@ export async function readStreamFully(
   } finally {
     reader.releaseLock();
   }
-  return Buffer.concat(chunks.map((c) => Buffer.from(c)));
+  // Buffer.concat accepts Uint8Array[] directly: one copy into the result.
+  return Buffer.concat(chunks);
 }
 
+/** Wraps a Buffer in one chunk. The caller gives up the Buffer and all aliases. */
 export function bufferToStream(buf: Buffer): ReadableStream<Uint8Array> {
-  // Capture once; the controller's enqueue copy isn't necessary because the
-  // backing Buffer is owned by us at this point.
+  // Copy slices to avoid exposing bytes elsewhere in the allocation, including Node's pool.
+  const chunk =
+    buf.byteOffset === 0 && buf.byteLength === buf.buffer.byteLength
+      ? new Uint8Array(buf.buffer, 0, buf.byteLength)
+      : new Uint8Array(buf);
   return new ReadableStream<Uint8Array>({
     start(controller) {
-      controller.enqueue(new Uint8Array(buf));
+      controller.enqueue(chunk);
       controller.close();
     },
   });

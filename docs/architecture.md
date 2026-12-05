@@ -67,7 +67,7 @@ get(cacheKey, softTags)
 ├── soft-tag freshness check — localTagTimestamps vs entry.timestamp
 │     │  any soft tag invalidated after entry? → MISS
 │     ▼
-├── bufferToStream(base64) → ReadableStream
+├── bufferToStream(Buffer.from(value, "base64")) → ReadableStream (one chunk; views the decoded Buffer, copies only small pooled ones)
 └── return CacheEntry { value, tags, stale, timestamp, expire, revalidate }
 ```
 
