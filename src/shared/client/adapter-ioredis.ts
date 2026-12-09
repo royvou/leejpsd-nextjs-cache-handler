@@ -28,6 +28,7 @@ function adapt(client: AnyRedis, isClusterClient = false): RedisClientLike {
       }
     },
     get: (k) => client.get(k),
+    getBuffer: (k) => client.getBuffer(k),
     set: (k, v, opts) => {
       const args: (string | number)[] = [];
       if (opts?.EX !== undefined) args.push("EX", opts.EX);

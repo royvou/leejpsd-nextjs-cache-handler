@@ -137,7 +137,7 @@ describe("seedBuildOutput", () => {
     const client = mock();
     await seedBuildOutput({ client: () => client, dir, buildNamespace: "d" });
 
-    const raw = client.kv.get("next-incremental:entry:d:/blog")!;
+    const raw = client.text("next-incremental:entry:d:/blog")!;
     const rec = deserializeCacheRecord<{
       value: { segmentData?: Map<string, Buffer> };
       revalidateSec?: number;

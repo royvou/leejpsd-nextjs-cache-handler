@@ -43,7 +43,7 @@ ctx contract are accepted (`ctx.cacheControl.revalidate` / `kind` and
 | `abortTimeoutMs` | `number` | `1500` | per-operation deadline; timeout ⇒ miss (reads) / ignored (writes) / thrown (hard invalidation, and `revalidateTag` with an `expire`). An invalidation that cannot be written at all (no connection, reconnect cooldown) is thrown the same way |
 | `fallback` | `"auto" \| "always" \| "never"` | `"auto"` | `always` = memory only (never connect); `never` = strict, Redis failures surface as misses |
 | `memoryMaxEntries` | `number` | `1000` | LRU cap for the in-memory fallback (and its tag index) |
-| `compression` | `"gzip" \| "brotli"` | off | transparent Redis value compression (node:zlib). Reads auto-detect, so instances with different settings interoperate; < 1 KiB stored plain. The plural handler compresses the RSC payload before base64 (`__ncgz2__:` / `__ncbr2__:`); releases up to 1.1.2 read those entries as misses, which matters only when versions share a build namespace |
+| `compression` | `"gzip" \| "brotli"` | off | transparent Redis value compression (node:zlib). Reads auto-detect, so instances with different settings interoperate; < 1 KiB stored plain. The plural handler compresses only the RSC payload: inside the binary format when the client has `getBuffer`, otherwise before base64 (`__ncgz2__:` / `__ncbr2__:`). Releases up to 1.1.2 read `__ncgz2__:`/`__ncbr2__:` entries as misses, and releases up to 1.2.x read binary entries as misses; that matters only when versions share a build namespace |
 | `staleWhileRevalidate` | `boolean` | `true` | plural handler only: serve stale in the SWR window |
 | `singleFlight` | `boolean` | `false` | opt-in refresh lock at the SWR boundary (leader/follower metrics; does not suppress refreshes) |
 | `singleFlightLockTtlSec` | `number` | `10` | lock TTL for `singleFlight` |
@@ -74,6 +74,11 @@ to the fallback path. Dropped connections are replaced automatically.
 
 You can also pass a **factory** returning any object satisfying
 `RedisClientLike` (see `src/types.ts`) — useful for Upstash/custom clients.
+Implement the optional `getBuffer(key)` (a GET that returns the raw bytes
+as a `Buffer`) to get the compact binary `'use cache'` entry format; the
+handler then also passes Buffers to `set` and to `eval`/`evalSha`
+arguments. Without it, entries are stored as base64 inside JSON text. See
+[architecture.md](./architecture.md#stored-entry-format-use-cache).
 
 ## SWR helpers (`.../cache-components` and root)
 

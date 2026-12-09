@@ -11,9 +11,19 @@ export interface RedisClientLike {
   isOpen: boolean;
   connect(): Promise<unknown>;
   get(key: string): Promise<string | null>;
+  /**
+   * Binary-safe GET: the stored bytes as a Buffer, without UTF-8 decoding.
+   * Optional. ioredis clients have it natively; `adaptRedisV5` adds it for
+   * redis@5. When present, the `'use cache'` handler reads entries with it
+   * and writes them in the compact binary format, passing a Buffer to `set`
+   * and to `eval`/`evalSha` arguments. When absent, entries are written in
+   * the base64-in-JSON text format, which `get` can read.
+   */
+  getBuffer?(key: string): Promise<Buffer | null>;
+  /** `value` is a Buffer only for clients that implement `getBuffer`. */
   set(
     key: string,
-    value: string,
+    value: string | Buffer,
     opts?: { EX?: number; NX?: boolean }
   ): Promise<unknown>;
   del(keys: string | string[]): Promise<number>;
@@ -23,11 +33,11 @@ export interface RedisClientLike {
   mGet(keys: string[]): Promise<(string | null)[]>;
   eval(
     script: string,
-    opts: { keys: string[]; arguments: string[] }
+    opts: { keys: string[]; arguments: (string | Buffer)[] }
   ): Promise<unknown>;
   evalSha?(
     sha: string,
-    opts: { keys: string[]; arguments: string[] }
+    opts: { keys: string[]; arguments: (string | Buffer)[] }
   ): Promise<unknown>;
   scriptLoad?(script: string): Promise<string>;
   scanIterator(opts: {
@@ -329,7 +339,7 @@ export interface CacheHandlerOptions {
  * Mirrors Next.js 16's internal CacheEntry type.
  */
 export interface CacheComponentsEntry {
-  /** Rendered RSC payload. Streamed during write, materialized to base64 in storage. */
+  /** Rendered RSC payload. Streamed during write, stored as bytes (binary format) or base64 (text format). */
   value: ReadableStream<Uint8Array>;
   tags: string[];
   /** SWR window start (seconds). */

@@ -33,10 +33,13 @@ import type {
 import {
   bufferToStream,
   decodeStoredEntry,
+  encodeBinaryEntry,
+  encodeBinaryEntrySync,
   encodeEnvelope,
   encodeWireEnvelope,
   readStreamFully,
   type DecodedEntry,
+  type EnvelopeMeta,
 } from "./serialize.js";
 import { partitionEntry, shouldServeStale } from "./swr.js";
 
@@ -152,8 +155,8 @@ interface HandlerState {
   logger: Logger;
   emit: MetricEmitter;
   conn: ConnectionManager;
-  /** Memory cache for entries when Redis is unavailable. */
-  memEntries: MemoryStore<string>;
+  /** Memory cache for entries when Redis is unavailable (binary format, uncompressed). */
+  memEntries: MemoryStore<Buffer>;
   /** Memory tag-set index for memory fallback path. */
   memTags: MemorySetStore;
   /** Memory tag-expiration timestamps. Mirrors next-cache:tag-expiration:*. */
@@ -203,7 +206,7 @@ function init(opts: CacheHandlerOptions): HandlerState {
     logger,
     emit,
     conn,
-    memEntries: new MemoryStore<string>(opts.memoryMaxEntries),
+    memEntries: new MemoryStore<Buffer>(opts.memoryMaxEntries),
     memTags: new MemorySetStore(opts.memoryMaxEntries),
     memTagExp: new Map(),
     localTagTimestamps: new Map(),
@@ -401,7 +404,8 @@ async function getImpl(
   const eKey = entryKey(state, cacheKey);
 
   // Try Redis first when allowed.
-  let raw: string | null = null;
+  let raw: Buffer | string | null = null;
+  let fromRedis = false;
 
   if (useRedis) {
     try {
@@ -411,9 +415,14 @@ async function getImpl(
         async () => {
           const client = await state.conn.getOrConnect();
           if (!client) return null;
-          return await client.get(eKey);
+          // Binary-safe read when the client supports it; a plain GET would
+          // decode binary entries as UTF-8 and mangle them.
+          return typeof client.getBuffer === "function"
+            ? await client.getBuffer(eKey)
+            : await client.get(eKey);
         }
       );
+      fromRedis = raw !== null;
     } catch (err) {
       if (err instanceof CacheTimeoutError) {
         state.emit({ type: "redis.timeout", meta: { op: "get" } });
@@ -564,7 +573,10 @@ async function getImpl(
   // where expire − revalidate is small (blocking discard instead of SWR) and
   // made the implicit-tags comparison in shouldDiscardCacheEntry see a lie.
   return {
-    value: bufferToStream(decoded.body),
+    // A Redis reply is ours alone, so an uncompressed payload can be handed
+    // over as a view of it. A memory-fallback value is shared by every read
+    // of that key, so its payload slice is copied (bufferToStream's default).
+    value: bufferToStream(decoded.body, fromRedis ? decoded.backing : undefined),
     tags: envelope.tags,
     stale: envelope.stale,
     timestamp: envelope.timestamp,
@@ -616,21 +628,23 @@ async function setImpl(
 
   const eKey = entryKey(state, cacheKey);
   const ttl = resolveTtlSeconds(entry);
-  const meta = {
+  const meta: EnvelopeMeta = {
     tags: entry.tags,
     stale: entry.stale,
     timestamp: entry.timestamp,
     expire: entry.expire,
     revalidate: entry.revalidate,
   };
-  const payload = encodeEnvelope(buf, meta);
+  // The memory fallback keeps the uncompressed binary form (local reads
+  // shouldn't pay decompress CPU); encoded only when it is written.
+  const memPayload = () => encodeBinaryEntrySync(buf, meta);
 
   const useRedis = gateRedis(state);
 
   if (!useRedis) {
     state.emit({ type: "build_phase.skip", meta: { op: "set" } });
     if (state.opts.fallback !== "never") {
-      state.memEntries.set(eKey, payload, ttl);
+      state.memEntries.set(eKey, memPayload(), ttl);
       for (const t of entry.tags) {
         state.memTags.sAdd(tagKey(state, t), eKey);
         state.memTags.expire(tagKey(state, t), ttl);
@@ -648,18 +662,17 @@ async function setImpl(
         const client = await state.conn.getOrConnect();
         if (!client) {
           if (state.opts.fallback !== "never") {
-            state.memEntries.set(eKey, payload, ttl);
+            state.memEntries.set(eKey, memPayload(), ttl);
           }
           return;
         }
-        // Compress only the Redis-bound copy — the memory fallback keeps the
-        // plain payload (local reads shouldn't pay decompress CPU).
-        const wirePayload = await encodeWireEnvelope(
-          buf,
-          meta,
-          payload,
-          state.opts.rest.compression
-        );
+        const compression = state.opts.rest.compression;
+        // Binary format when the client can read it back byte-exact;
+        // otherwise the base64-in-JSON text format of 1.2.0.
+        const wirePayload: Buffer | string =
+          typeof client.getBuffer === "function"
+            ? await encodeBinaryEntry(buf, meta, compression)
+            : await encodeWireEnvelope(buf, meta, encodeEnvelope(buf, meta), compression);
         if (entry.tags.length === 0) {
           // No tags → simple SET.
           await client.set(eKey, wirePayload, { EX: ttl });
@@ -686,7 +699,7 @@ async function luaSetWithTags(
   client: RedisClientLike,
   state: HandlerState,
   eKey: string,
-  payload: string,
+  payload: Buffer | string,
   ttl: number,
   tags: string[]
 ): Promise<void> {

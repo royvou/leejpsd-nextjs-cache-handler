@@ -6,6 +6,10 @@
  * can't: the marked string survives the real clients and the Lua
  * SET-with-tags path byte for byte, and entries in the format written up to
  * 1.1.2 (whole envelope compressed) still read back.
+ *
+ * Handlers get the client without `getBuffer` (a custom string-only client),
+ * because clients that have it store the binary format instead; that one is
+ * covered in entry-format.test.ts.
  */
 
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -25,6 +29,7 @@ import {
   getRedisUrl,
   isRedisReachable,
   readStreamFully,
+  stringOnly,
 } from "./_redis-helpers.js";
 
 const NAMESPACE = "it-compress";
@@ -90,7 +95,7 @@ for (const adapter of adapters) {
     let client: RedisClientLike;
     const make = (compression?: "gzip" | "brotli") =>
       createCacheComponentsHandler({
-        client: () => client,
+        client: () => stringOnly(client),
         keyPrefix: "next-cache:",
         buildNamespace: () => NAMESPACE,
         abortTimeoutMs: 3000,

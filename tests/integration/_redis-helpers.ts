@@ -77,3 +77,14 @@ export function bufferToStream(buf: Buffer): ReadableStream<Uint8Array> {
     },
   });
 }
+
+/** The same client with `getBuffer` hidden, like a string-only custom client. */
+export function stringOnly(client: RedisClientLike): RedisClientLike {
+  return new Proxy(client, {
+    get(target, prop) {
+      if (prop === "getBuffer") return undefined;
+      const v = Reflect.get(target, prop, target) as unknown;
+      return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(target) : v;
+    },
+  });
+}

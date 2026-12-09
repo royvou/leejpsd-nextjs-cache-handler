@@ -46,7 +46,7 @@ export async function execLuaScript<TResult = unknown>(
   client: RedisClientLike,
   name: ScriptName,
   keys: string[],
-  args: string[]
+  args: (string | Buffer)[]
 ): Promise<TResult> {
   const body = SCRIPTS[name];
   let cachedSha = shaCache.get(name);

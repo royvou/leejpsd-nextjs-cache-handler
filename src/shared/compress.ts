@@ -12,7 +12,9 @@
  *   the bytes it encodes.
  * - `compressBytes`: raw bytes in, raw bytes out. The 'use cache' handler
  *   compresses the payload with it before anything is base64-encoded; the
- *   envelope around it is in `cache-components/serialize.ts`.
+ *   envelope around it is in `cache-components/serialize.ts`. Its binary
+ *   entry format uses it too, records the codec in its own header and needs
+ *   neither a marker nor base64.
  *
  * Values without a marker pass through untouched, so mixed caches stay
  * readable: entries written before compression was enabled, or by instances
