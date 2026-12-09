@@ -57,17 +57,17 @@ forcing every multi-key Lua script to land on the same hash slot:
 ```
 get(cacheKey, softTags)
 ├── shouldUseRedis() — gate (build-phase, fallback policy)
-├── withAbortSignal(1.5s) → client.get(entryKey)
+├── withAbortSignal(1.5s) → client.getBuffer(entryKey)  (client.get if the client has no getBuffer)
 │     │  Redis miss / timeout? → memory fallback
 │     ▼
-├── decodeEnvelope(raw) — JSON parse + base64
+├── decodeStoredEntry(raw) — binary entry (header + bytes) or legacy JSON + base64; undecodable → MISS
 ├── partitionEntry(entry) — 3-axis SWR (fresh / stale / expired)
 │     │  expired or staleWhileRevalidate=false → MISS, evict, return undefined
 │     ▼
 ├── soft-tag freshness check — localTagTimestamps vs entry.timestamp
 │     │  any soft tag invalidated after entry? → MISS
 │     ▼
-├── bufferToStream(Buffer.from(value, "base64")) → ReadableStream (one chunk; views the decoded Buffer, copies only small pooled ones)
+├── bufferToStream(payload, backing) → ReadableStream (one chunk; views the payload when the Redis reply Buffer is ours alone, otherwise copies it)
 └── return CacheEntry { value, tags, stale, timestamp, expire, revalidate }
 ```
 
@@ -79,10 +79,11 @@ set(cacheKey, pendingEntry: Promise<CacheEntry>)
 ├── readStreamFully(value) — Buffer materialization
 │     │  partial-write error? → discard, emit cache.set.failed
 │     ▼
-├── encodeEnvelope(buf, meta) — JSON + base64
 ├── shouldUseRedis() — gate
-│     │  build phase / no Redis? → memory fallback only
+│     │  build phase / no Redis? → memory fallback only (binary entry, uncompressed)
 │     ▼
+├── encodeBinaryEntry(buf, meta, compression) — header + raw (or compressed) bytes
+│     (string-only client without getBuffer: encodeEnvelope + compressValue, the legacy text format)
 └── withAbortSignal(1.5s) → execLuaScript("setWithTags",
                                            [entryKey, ...tagKeys],
                                            [payload, ttl, ttl, tagCount])
@@ -90,6 +91,76 @@ set(cacheKey, pendingEntry: Promise<CacheEntry>)
      ▼  (atomic SET + N×SADD + N×EXPIRE in one round trip)
    done.
 ```
+
+## Stored entry format (`'use cache'`)
+
+Since 1.2.0 a `'use cache'` entry is stored as bytes, not text:
+
+```
+offset  size  field
+0       4     magic 00 6E 63 65 ("\0nce")
+4       1     format version (1)
+5       1     payload codec: 0 = raw, 1 = gzip, 2 = brotli
+6       4     header length H (uint32 BE)
+10      4     stored payload length P (uint32 BE)
+14      H     header: UTF-8 JSON {tags, stale, timestamp, expire, revalidate}
+14+H    P     payload: the stream bytes, compressed per the codec
+```
+
+The value must be exactly `14 + H + P` bytes; a truncated or padded value,
+an unknown version or codec, a bad header or a corrupt compressed body is a
+cache miss (`cache.miss` with `reason: "decode-error"`). Only the payload is
+compressed, and only when `compression` is set and the payload is at least
+1 KiB; the header stays readable without zlib.
+
+Up to 1.1.x the entry was `JSON.stringify({value: <base64>, tags, …})`,
+optionally wrapped by `compression` as `__ncgz__:<base64 of gzip>` or
+`__ncbr__:<…>`. Base64 makes an uncompressed entry a third larger than its
+payload, and with compression the payload went through base64 twice (once
+inside the JSON, once around the compressed bytes), which also made gzip work
+on base64 text instead of the RSC bytes. `scripts/bench-entry-format.mjs`
+compares the two: uncompressed entries are 25% smaller, gzip-compressed RSC
+payloads 45–55% smaller.
+
+**Reading both formats.** The binary format starts with byte `0x00`. No
+legacy entry can: JSON text starts with `{` and the compression markers with
+`_`. `decodeStoredEntry` decodes binary entries and passes everything else
+to the legacy path, so entries written by older releases stay readable.
+
+**Clients.** Binary values need a GET that returns the raw bytes: a plain
+GET decodes them as UTF-8 and replaces invalid sequences, irreversibly.
+`RedisClientLike.getBuffer` is that GET. ioredis has it natively (single
+node, Sentinel and Cluster), and `adaptRedisV5` adds it for redis@5 through
+`withTypeMapping({ [RESP_TYPES.BLOB_STRING]: Buffer })`, which works under
+RESP2 and RESP3. Writes need nothing new: both clients send Buffer
+arguments as-is, to `SET` and to the `set-with-tags` script's `ARGV[1]`
+(Redis strings are binary-safe). A custom client without `getBuffer` keeps
+reading and writing the legacy text format. MGET is only used for tag
+markers, which stay plain text.
+
+**Older releases and rolling deploys.** Entry keys include the deploy
+namespace (`DEPLOYMENT_VERSION`), so two releases deployed with different
+namespaces never read each other's entries. When they do share a namespace
+(no `DEPLOYMENT_VERSION`, or one reused across the upgrade), a release up to
+1.1.x reads a binary entry with a plain GET, gets text that starts with
+`\u0000`, finds no compression marker, and fails `JSON.parse`. Every
+release since 0.1.0 catches that and reports a miss (`decode-error`); none
+of them deletes the entry or serves its bytes. The old instance re-renders
+and overwrites the key in the text format, which new instances read. So a
+mixed fleet only loses hit rate on the old instances until the rollout
+finishes, and a downgrade starts with misses on binary entries until they
+are rewritten or expire. Neither direction can serve wrong content or throw.
+
+**Memory fallback.** Entries are kept in the binary format, uncompressed.
+Each read gets its own copy of the payload, because the stored Buffer is
+shared by every read of that key.
+
+**ISR (`cacheHandler`).** ISR records still use the base64-in-JSON format
+(`incremental/serialize.ts`). They would gain too (an `APP_PAGE` record
+carries `rscData` and `segmentData` Buffers next to the HTML string, all
+base64-encoded), but the record is a tree with several Buffers, so it needs a
+different binary layout, and `seed` writes the same format. That is left for
+a separate change.
 
 ## Tag invalidation
 

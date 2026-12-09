@@ -4,6 +4,10 @@
  *
  * Lua execution is faked: we route known SCRIPTS by SHA1 (or body match) to
  * their JS analogs so the handler's atomicity contract gets exercised.
+ *
+ * Values are stored as written (string or Buffer). Like a real client, `get`
+ * and `mGet` decode stored bytes as UTF-8 (so binary values come back
+ * mangled), and `getBuffer` returns the exact bytes.
  */
 
 import { createHash } from "node:crypto";
@@ -16,12 +20,23 @@ interface MockOptions {
   delayMs?: number;
   /** Make the next N commands throw. Decremented on each call. */
   failNext?: number;
+  /**
+   * Omit `getBuffer`, like a custom client that only speaks strings. The
+   * `'use cache'` handler then writes the legacy text format.
+   */
+  stringOnly?: boolean;
+}
+
+function asText(v: string | Buffer | undefined): string | null {
+  if (v === undefined) return null;
+  return typeof v === "string" ? v : v.toString("utf8");
 }
 
 export class MockRedisClient implements RedisClientLike {
   isOpen = false;
   isCluster?: boolean;
-  readonly kv = new Map<string, string>();
+  readonly kv = new Map<string, string | Buffer>();
+  getBuffer?: (key: string) => Promise<Buffer | null>;
   readonly sets = new Map<string, Set<string>>();
   readonly errorListeners: Array<(err: Error) => void> = [];
   private readonly shaToName = new Map<string, ScriptName>();
@@ -29,6 +44,14 @@ export class MockRedisClient implements RedisClientLike {
 
   constructor(options: MockOptions = {}) {
     this.options = options;
+    if (!options.stringOnly) {
+      this.getBuffer = async (key: string): Promise<Buffer | null> => {
+        await this.tick();
+        const v = this.kv.get(key);
+        if (v === undefined) return null;
+        return typeof v === "string" ? Buffer.from(v, "utf8") : Buffer.from(v);
+      };
+    }
     for (const name of Object.keys(SCRIPTS) as ScriptName[]) {
       const sha = createHash("sha1").update(SCRIPTS[name]).digest("hex");
       this.shaToName.set(sha, name);
@@ -52,12 +75,17 @@ export class MockRedisClient implements RedisClientLike {
 
   async get(key: string): Promise<string | null> {
     await this.tick();
-    return this.kv.get(key) ?? null;
+    return asText(this.kv.get(key));
+  }
+
+  /** Test helper: the stored value as text (UTF-8 for Buffers). */
+  text(key: string): string | null {
+    return asText(this.kv.get(key));
   }
 
   async set(
     key: string,
-    value: string,
+    value: string | Buffer,
     opts?: { EX?: number; NX?: boolean }
   ): Promise<unknown> {
     await this.tick();
@@ -108,10 +136,10 @@ export class MockRedisClient implements RedisClientLike {
 
   async mGet(keys: string[]): Promise<(string | null)[]> {
     await this.tick();
-    return keys.map((k) => this.kv.get(k) ?? null);
+    return keys.map((k) => asText(this.kv.get(k)));
   }
 
-  async eval(script: string, opts: { keys: string[]; arguments: string[] }): Promise<unknown> {
+  async eval(script: string, opts: { keys: string[]; arguments: (string | Buffer)[] }): Promise<unknown> {
     await this.tick();
     const sha = createHash("sha1").update(script).digest("hex");
     const name = this.shaToName.get(sha);
@@ -119,7 +147,7 @@ export class MockRedisClient implements RedisClientLike {
     return this.runLua(name, opts.keys, opts.arguments);
   }
 
-  async evalSha(sha: string, opts: { keys: string[]; arguments: string[] }): Promise<unknown> {
+  async evalSha(sha: string, opts: { keys: string[]; arguments: (string | Buffer)[] }): Promise<unknown> {
     await this.tick();
     const name = this.shaToName.get(sha);
     if (!name) {
@@ -191,7 +219,7 @@ export class MockRedisClient implements RedisClientLike {
     this.options.failNext = (this.options.failNext ?? 0) + count;
   }
 
-  private runLua(name: ScriptName, keys: string[], args: string[]): unknown {
+  private runLua(name: ScriptName, keys: string[], args: (string | Buffer)[]): unknown {
     if (name === "setWithTags") {
       const [entryKey, ...tagKeys] = keys;
       if (!entryKey) throw new Error("[mock] setWithTags missing entry key");
@@ -210,7 +238,7 @@ export class MockRedisClient implements RedisClientLike {
     }
     if (name === "revalidateHard") {
       const [tagKey, markerKey] = keys;
-      const [nowMs] = args;
+      const nowMs = asText(args[0]) ?? undefined;
       if (!tagKey || !markerKey || nowMs === undefined) {
         throw new Error("[mock] revalidateHard missing args");
       }
@@ -227,7 +255,7 @@ export class MockRedisClient implements RedisClientLike {
     }
     if (name === "refreshTagLock") {
       const [lockKey] = keys;
-      const [owner] = args;
+      const owner = args[0];
       if (!lockKey || owner === undefined) throw new Error("[mock] refreshTagLock missing args");
       if (this.kv.has(lockKey)) return 0;
       this.kv.set(lockKey, owner);

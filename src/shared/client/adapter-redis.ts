@@ -15,6 +15,21 @@ import { nodeRequire } from "../node-require.js";
 
 export function adaptRedisV5(client: RedisClientType): RedisClientLike {
   const like = client as unknown as RedisClientLike;
+  // Binary-safe GET for 'use cache' entries. withTypeMapping returns a proxy
+  // over the same connection that decodes bulk strings as Buffers (RESP2 and
+  // RESP3 alike). Skipped if the client predates type mapping or the
+  // `redis` package cannot be resolved: the handler then keeps the text format.
+  if (typeof client.withTypeMapping === "function") {
+    try {
+      const { RESP_TYPES } = nodeRequire("redis") as typeof import("redis");
+      const binary = client.withTypeMapping({
+        [RESP_TYPES.BLOB_STRING]: Buffer,
+      });
+      like.getBuffer = (k) => binary.get(k) as Promise<Buffer | null>;
+    } catch {
+      /* text format only */
+    }
+  }
   like.dispose = () => {
     try {
       client.destroy();

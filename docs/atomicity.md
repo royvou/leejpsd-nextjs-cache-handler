@@ -43,7 +43,7 @@ one atomic execution.
 ```lua
 KEYS[1]      -- entry key
 KEYS[2..N]   -- tag set keys
-ARGV[1]      -- payload (JSON envelope)
+ARGV[1]      -- payload (binary entry, or JSON envelope text for string-only clients)
 ARGV[2]      -- entry TTL (sec)
 ARGV[3]      -- tag TTL (sec)
 ARGV[4]      -- tag count

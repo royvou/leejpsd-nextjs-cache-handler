@@ -9,6 +9,8 @@
  *   - cross-"instance" (two handler objects) tag propagation on a cluster
  *   - tagPubSub degrades gracefully (no subscribe on the cluster adapter)
  */
+import { randomBytes } from "node:crypto";
+
 import { describe, expect, it, vi } from "vitest";
 
 import { createCacheComponentsHandler } from "../../src/cache-components/index.js";
@@ -19,6 +21,7 @@ import {
 } from "../../src/shared/client/adapter-ioredis.js";
 import {
   bufferToStream,
+  isBinaryEntry,
   readStreamFully,
 } from "../../src/cache-components/serialize.js";
 import type { CacheComponentsEntry } from "../../src/types.js";
@@ -103,6 +106,35 @@ describe("Redis Cluster e2e — cacheHandlers (plural)", () => {
     // And the normal path still works.
     await h.set("k", Promise.resolve(entry()));
     expect(await h.get("k", [])).toBeDefined();
+  });
+});
+
+describe("Redis Cluster e2e — binary 'use cache' entries", () => {
+  it("raw bytes survive SET-with-tags and GET on a cluster (plain and gzip)", async () => {
+    const ns = `cl-${Math.floor(Math.random() * 1e9)}`;
+    const client = adaptCluster(createIoredisCluster({ type: "cluster", nodes: NODES }));
+    try {
+      await client.connect();
+      for (const compression of [undefined, "gzip"] as const) {
+        const h = createCacheComponentsHandler({
+          client: () => client,
+          hashTag: true,
+          abortTimeoutMs: 3000,
+          buildNamespace: ns,
+          ...(compression ? { compression } : {}),
+        });
+        const payload = randomBytes(1024 * 1024);
+        await h.set("bin", Promise.resolve(entry({ value: bufferToStream(payload), tags: ["a", "b"] })));
+        const stored = (await client.getBuffer!(`next-cache:entry:{${ns}}:bin`))!;
+        expect(isBinaryEntry(stored)).toBe(true);
+        expect(stored[5]).toBe(compression ? 1 : 0);
+        const got = await h.get("bin", []);
+        expect((await readStreamFully(got!.value)).equals(payload)).toBe(true);
+        expect(got!.tags).toEqual(["a", "b"]);
+      }
+    } finally {
+      client.dispose?.();
+    }
   });
 });
 

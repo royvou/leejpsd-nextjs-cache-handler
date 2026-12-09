@@ -162,7 +162,7 @@ describe("cacheHandlers — marker wire format compatibility (0.4.2)", () => {
     await handler.updateTags(["posts"], { expire: 30 });
     const marker = [...client.kv.entries()].find(([k]) => k.includes("tag-expiration"));
     expect(marker).toBeDefined();
-    const value = marker![1];
+    const value = String(marker![1]);
     expect(value).toBe(`${T0 + 10}|${T0 + 10 + 30_000}`);
     // 0.4.1 readers do Number.parseInt(v, 10) — must yield the stale stamp.
     expect(Number.parseInt(value, 10)).toBe(T0 + 10);

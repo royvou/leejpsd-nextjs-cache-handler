@@ -14,13 +14,7 @@ import { performance } from "node:perf_hooks";
 import { randomBytes } from "node:crypto";
 import v8 from "node:v8";
 
-if (!process.features.typescript) {
-  console.error(
-    "bench-serialize.mjs imports the TypeScript sources directly and needs Node >= 22.18 " +
-      "(or 22.6+ with --experimental-strip-types)."
-  );
-  process.exit(1);
-}
+import "./_ts-sources.mjs";
 
 const { bufferToStream, readStreamFully } = await import("../src/cache-components/serialize.ts");
 const { deserializeCacheRecord, serializeCacheRecord } =

@@ -381,8 +381,11 @@ describe("cacheHandlers — getExpiration (spec §2.3)", () => {
 describe("cacheHandlers — transparent compression", () => {
   const bigBody = "The quick brown fox jumps over the lazy dog. ".repeat(200);
 
-  function setupCompressed(compression?: "gzip" | "brotli") {
-    const client = new MockRedisClient();
+  function setupCompressed(
+    compression?: "gzip" | "brotli",
+    clientOpts: { stringOnly?: boolean } = {}
+  ) {
+    const client = new MockRedisClient(clientOpts);
     client.isOpen = true;
     const make = (c?: "gzip" | "brotli") =>
       createCacheComponentsHandler({
@@ -406,13 +409,32 @@ describe("cacheHandlers — transparent compression", () => {
       k.includes("entry:")
     );
     const stored = client.kv.get(entryRedisKey!)!;
-    expect(stored.startsWith("__ncgz__:")).toBe(true);
+    // Binary entry: magic "\0nce", version 1, codec 1 (gzip).
+    expect(Buffer.isBuffer(stored)).toBe(true);
+    expect([...(stored as Buffer).subarray(0, 6)]).toEqual([0, 0x6e, 0x63, 0x65, 1, 1]);
     expect(stored.length).toBeLessThan(bigBody.length);
 
     const got = await handler.get("big", []);
     expect(got).toBeDefined();
     const buf = await readStreamFully(got!.value);
     expect(buf.toString("utf8")).toBe(bigBody);
+  });
+
+  it("writes the legacy marker format for a client without getBuffer", async () => {
+    const { handler, client } = setupCompressed("gzip", { stringOnly: true });
+    await handler.set(
+      "big",
+      Promise.resolve(
+        makeEntry({ value: bufferToStream(Buffer.from(bigBody)), tags: ["t"] })
+      )
+    );
+    const entryRedisKey = [...client.kv.keys()].find((k) => k.includes("entry:"));
+    const stored = client.kv.get(entryRedisKey!)!;
+    expect(typeof stored).toBe("string");
+    expect((stored as string).startsWith("__ncgz__:")).toBe(true);
+
+    const got = await handler.get("big", []);
+    expect((await readStreamFully(got!.value)).toString("utf8")).toBe(bigBody);
   });
 
   it("a handler without compression reads entries written with it (mixed fleet)", async () => {

@@ -15,6 +15,10 @@
  *
  * Only entry values are compressed. Tag markers and tag states are a few
  * bytes each and stay plain.
+ *
+ * `'use cache'` entries in the binary format (cache-components/serialize.ts)
+ * compress only their payload bytes with `compressBuffer` and record the
+ * codec in their own header, so they carry no marker and no base64.
  */
 
 import { promisify } from "node:util";
@@ -35,7 +39,8 @@ export type CompressionAlgo = "gzip" | "brotli";
 
 const GZIP_MARKER = "__ncgz__:";
 const BROTLI_MARKER = "__ncbr__:";
-const MIN_COMPRESS_BYTES = 1024;
+/** Payloads below this size are stored uncompressed. */
+export const MIN_COMPRESS_BYTES = 1024;
 
 /**
  * Brotli's default quality (11) is tuned for static assets and is far too
@@ -46,19 +51,33 @@ const BROTLI_OPTS = {
   params: { [constants.BROTLI_PARAM_QUALITY]: 5 },
 };
 
+/** Compress raw bytes. No size threshold and no marker: callers decide both. */
+export async function compressBuffer(
+  input: Buffer,
+  algo: CompressionAlgo
+): Promise<Buffer> {
+  return algo === "gzip"
+    ? await gzipAsync(input)
+    : await brotliCompressAsync(input, BROTLI_OPTS);
+}
+
+/** Inverse of {@link compressBuffer}. Throws on corrupt input. */
+export async function decompressBuffer(
+  input: Buffer,
+  algo: CompressionAlgo
+): Promise<Buffer> {
+  return algo === "gzip"
+    ? await gunzipAsync(input)
+    : await brotliDecompressAsync(input);
+}
+
 export async function compressValue(
   value: string,
   algo: CompressionAlgo | undefined
 ): Promise<string> {
   if (!algo || Buffer.byteLength(value) < MIN_COMPRESS_BYTES) return value;
-  const input = Buffer.from(value);
-  if (algo === "gzip") {
-    return GZIP_MARKER + (await gzipAsync(input)).toString("base64");
-  }
-  return (
-    BROTLI_MARKER +
-    (await brotliCompressAsync(input, BROTLI_OPTS)).toString("base64")
-  );
+  const packed = await compressBuffer(Buffer.from(value), algo);
+  return (algo === "gzip" ? GZIP_MARKER : BROTLI_MARKER) + packed.toString("base64");
 }
 
 /**
